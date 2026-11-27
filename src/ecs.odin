@@ -3,7 +3,8 @@ package ecs
 
 EntityID :: distinct u64
 
-MAX_ENTITIES :: 100_000
+MAX_ENTITIES :: #config(RAVEN_MAX_ENTITIES, 100_000)
+#assert(MAX_ENTITIES > 0 && MAX_ENTITIES <= 0xffff_ffff)
 
 entity_index :: #force_inline proc(id: EntityID) -> u32 {
     return u32(u64(id) & 0xFFFFFFFF)
@@ -51,12 +52,10 @@ make_entity :: proc(world: ^World) -> EntityID {
 }
 
 destroy_entity :: proc(world: ^World, entity: EntityID) {
-    index := entity_index(entity)
-    gen := entity_generation(entity)
-
-    if world.generations[index] != gen {
+    if !is_alive(world, entity) {
         return
     }
+    index := entity_index(entity)
 
     for _, pool in world.pools {
         if base_has(pool, entity) {
@@ -132,16 +131,11 @@ register_component_pool :: proc(world: ^World, cp: ^ComponentPool($T)) {
 
 add :: proc(world: ^World, entity: EntityID, component: $T) {
     base_pool_ptr, pool_ok := world.pools[T]
-    if !pool_ok {
+    if !pool_ok || !is_alive(world, entity) {
         return
     }
     cp := cast(^ComponentPool(T))base_pool_ptr
     eidx := i64(entity_index(entity))
-
-    if eidx >= i64(len(cp.base.sparse)) {
-        // Entity index is out of bounds, just return here silently
-        return
-    }
 
     // If entity already has this component, overwrite it
     existing := cp.base.sparse[eidx]
@@ -161,63 +155,48 @@ has :: proc(world: ^World, entity: EntityID, $T: typeid) -> bool {
     if !ok {
         return false
     }
-    cp := cast(^ComponentPool(T))base_pool_ptr
-    index := i64(entity_index(entity))
-    if index >= i64(len(cp.base.sparse)) {
-        return false
-    }
-    return cp.base.sparse[index] >= 0
+    return base_has(base_pool_ptr, entity)
 }
 
 get :: #force_inline proc(world: ^World, entity: EntityID, $T: typeid) -> (component: ^T, ok: bool) {
-    base_pool_ptr, pool_ok := world.pools[T]
+    pool, pool_ok := world.pools[T]
     if !pool_ok {
         return nil, false
     }
-    cp := cast(^ComponentPool(T))base_pool_ptr
-    idx := cp.base.sparse[i64(entity_index(entity))]
-    
-    // Minimal bounds check - faster than calling has()
-    if idx < 0 || idx >= i64(len(cp.dense)) {
-        return nil, false
-    }
-    
-    return &cp.dense[idx], true
+    return pool_get(cast(^ComponentPool(T))pool, entity)
 }
 
 remove :: #force_inline proc(world: ^World, entity: EntityID, $T: typeid) {
-    base_pool_ptr, pool_ok := world.pools[T]
-    if !pool_ok {
-        return
+    pool, ok := world.pools[T]
+    if ok && base_has(pool, entity) {
+        pool.remover(pool, entity)
     }
-    cp := cast(^ComponentPool(T))base_pool_ptr
-    eidx := i64(entity_index(entity))
-    idx := cp.base.sparse[eidx]
+}
 
-    if idx < 0 || idx >= i64(len(cp.dense)) {
-        return
+@(private)
+component_index :: #force_inline proc(pool: ^BaseComponentPool, entity: EntityID) -> i64 {
+    index := entity_index(entity)
+    if u64(index) >= u64(len(pool.sparse)) {
+        return -1
     }
-
-    last_idx := len(cp.dense) - 1
-
-    if idx != i64(last_idx) {
-        moved_entity := cp.base.owners[last_idx]
-        cp.dense[idx] = cp.dense[last_idx]
-        cp.base.owners[idx] = moved_entity
-        cp.base.sparse[i64(entity_index(moved_entity))] = idx
+    dense_index := pool.sparse[index]
+    if dense_index < 0 || pool.owners[dense_index] != entity {
+        return -1
     }
-
-    resize(&cp.dense, last_idx)
-    resize(&cp.base.owners, last_idx)
-    cp.base.sparse[eidx] = -1
+    return dense_index
 }
 
 base_has :: #force_inline proc(pool: ^BaseComponentPool, entity: EntityID) -> bool {
-    index := i64(entity_index(entity))
-    if index >= i64(len(pool.sparse)) {
-        return false
+    return component_index(pool, entity) >= 0
+}
+
+@(private)
+pool_get :: #force_inline proc(pool: ^ComponentPool($T), entity: EntityID) -> (^T, bool) {
+    idx := component_index(&pool.base, entity)
+    if idx < 0 {
+        return nil, false
     }
-    return pool.sparse[index] >= 0
+    return &pool.dense[idx], true
 }
 
 // --- Unified Query System ---
@@ -235,19 +214,20 @@ query :: proc(world: ^World, components: ..typeid) -> ^QueryIterator {
     it.pools = make([dynamic]^BaseComponentPool)
     it.source_pool_index = -1
 
-    min_len := MAX_ENTITIES + 1
+    min_len := 0
     
     for component_type, i in components {
         pool, ok := world.pools[component_type]
 
         if !ok {
+            it.source_pool_index = -1
             return it
         }
 
         append(&it.pools, pool)
 
         pool_len := len(pool.owners) 
-        if pool_len < min_len {
+        if i == 0 || pool_len < min_len {
             min_len = pool_len
             it.source_pool_index = i
         }
@@ -308,16 +288,7 @@ get_from_query :: proc(it: ^QueryIterator, entity: EntityID, $T: typeid) -> (com
         return nil, false
     }
     
-    // Cast the pool to the right type
-    pool := cast(^ComponentPool(T))it.pools[pool_index]
-    
-    // Get the component using fast access (no bounds checking needed since we're iterating)
-    idx := pool.base.sparse[i64(entity_index(entity))]
-    if idx < 0 || idx >= i64(len(pool.dense)) {
-        return nil, false
-    }
-    
-    return &pool.dense[idx], true
+    return pool_get(cast(^ComponentPool(T))it.pools[pool_index], entity)
 }
 
 // Clean up query iterator
