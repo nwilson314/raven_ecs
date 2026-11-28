@@ -105,18 +105,18 @@ next_two :: #force_inline proc(it: ^QueryTwo($A, $B)) -> (entity: EntityID, a: ^
     for it.cursor < len(it.source.owners) {
         i := it.cursor
         it.cursor += 1
-        entity := it.source.owners[i]
+        candidate := it.source.owners[i]
 
         // A source owner is live, so the sparse index is enough to test membership.
-        j := it.probe.sparse[entity_index(entity)]
+        j := it.probe.sparse[entity_index(candidate)]
         if j < 0 {
             continue
         }
 
         if it.source_is_a {
-            return entity, &it.a.dense[i], &it.b.dense[j], true
+            return candidate, &it.a.dense[i], &it.b.dense[j], true
         }
-        return entity, &it.a.dense[j], &it.b.dense[i], true
+        return candidate, &it.a.dense[j], &it.b.dense[i], true
     }
 
     return EntityID(~u64(0)), nil, nil, false
@@ -162,8 +162,8 @@ next_join :: #force_inline proc(it: ^QueryJoin($N)) -> (entity: EntityID, indice
     candidates: for it.cursor < len(source.owners) {
         i := it.cursor
         it.cursor += 1
-        entity := source.owners[i]
-        index := entity_index(entity)
+        candidate := source.owners[i]
+        index := entity_index(candidate)
 
         #unroll for j in 0..<N {
             if j == source_index {
@@ -176,7 +176,7 @@ next_join :: #force_inline proc(it: ^QueryJoin($N)) -> (entity: EntityID, indice
                 indices[j] = dense_index
             }
         }
-        return entity, indices, true
+        return candidate, indices, true
     }
     return EntityID(~u64(0)), {}, false
 }

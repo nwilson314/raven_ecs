@@ -391,7 +391,7 @@ test_missing_query_pool :: proc(t: ^testing.T) {
     world: ecs.World
     defer ecs.destroy_world(&world)
     ecs.create_component_pool(&world, Position)
-    for i in 0..<2 {
+    for _ in 0..<2 {
         ecs.add(&world, ecs.make_entity(&world), Position{})
     }
     it := ecs.query_typed(&world, Position, Velocity)

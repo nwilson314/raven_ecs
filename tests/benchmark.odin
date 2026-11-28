@@ -58,6 +58,8 @@ run_position_updates :: proc(world: ^ecs.World, frames: int, $use_query_pointers
 			when !use_query_pointers {
 				pos, _ = ecs.get(world, entity, Position)
 				vel, _ = ecs.get(world, entity, Velocity)
+			} else {
+				_ = entity
 			}
 			pos.x += vel.dx * 0.016
 			pos.y += vel.dy * 0.016
