@@ -1,6 +1,7 @@
 package main
 
 import "core:testing"
+import "core:slice"
 import ecs "../src"
 
 @(test)
@@ -105,6 +106,10 @@ test_query_collect :: proc(t: ^testing.T) {
     }
     testing.expect(t, found_e2 && found_e3, "Did not collect the correct entities")
 
+    typed := ecs.query_collect_typed(&world, Position, Velocity)
+    defer delete(typed)
+    testing.expect(t, slice.equal(typed[:], collected_entities[:]))
+
     // Clean up
     ecs.destroy_world(&world)
 }
@@ -137,46 +142,131 @@ test_destroy_entity_removes_components :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_query_with_helper_functions :: proc(t: ^testing.T) {
+test_typed_query_returns_matching_components :: proc(t: ^testing.T) {
     world: ecs.World
+    defer ecs.destroy_world(&world)
     ecs.create_component_pool(&world, Position)
     ecs.create_component_pool(&world, Velocity)
 
-    // Create entities with both components
-    e1 := ecs.make_entity(&world)
-    ecs.add(&world, e1, Position{10, 20})
-    ecs.add(&world, e1, Velocity{5, 3})
+    ecs.add(&world, ecs.make_entity(&world), Position{10, 20})
+    ecs.add(&world, ecs.make_entity(&world), Position{30, 40})
+    ecs.add(&world, ecs.make_entity(&world), Velocity{1, 2})
+    matched := ecs.make_entity(&world)
+    ecs.add(&world, matched, Position{50, 60})
+    ecs.add(&world, matched, Velocity{5, 3})
 
-    e2 := ecs.make_entity(&world)
-    ecs.add(&world, e2, Position{30, 40})
-    ecs.add(&world, e2, Velocity{1, 2})
-
-    // Test the new helper functions
-    it := ecs.query(&world, Position, Velocity)
-
-    // Get first entity
-    entity, ok := ecs.next(it)
-    testing.expect(t, ok, "Should get first entity")
-
-    // Use helper functions to get components
-    pos, pos_ok := ecs.get_from_query(it, entity, Position)
-    vel, vel_ok := ecs.get_from_query(it, entity, Velocity)
-
-    testing.expect(t, pos_ok, "Should get Position component")
-    testing.expect(t, vel_ok, "Should get Velocity component")
-    testing.expect(t, pos.x == 10 && pos.y == 20, "Position data should be correct")
-    testing.expect(t, vel.dx == 5 && vel.dy == 3, "Velocity data should be correct")
-
-    // Test that components are the right types (this will compile if types are correct)
-    pos.x += vel.dx  // This should work if pos is ^Position and vel is ^Velocity
+    // Velocity is smaller. The output order follows the requested types.
+    it := ecs.query_typed(&world, Position, Velocity)
+    entity, pos, vel, ok := ecs.next_typed(&it)
+    if !testing.expect(t, ok && entity == matched && pos != nil && vel != nil) {
+        return
+    }
+    testing.expect_value(t, pos^, Position{50, 60})
+    testing.expect_value(t, vel^, Velocity{5, 3})
+    pos.x += vel.dx
     pos.y += vel.dy
 
-    testing.expect(t, pos.x == 15 && pos.y == 23, "Component modification should work")
+    reverse := ecs.query_typed(&world, Velocity, Position)
+    reverse_entity, reverse_vel, reverse_pos, reverse_ok := ecs.next_typed(&reverse)
+    testing.expect(t, reverse_ok && reverse_entity == matched && reverse_vel == vel && reverse_pos == pos)
+    stored, found := ecs.get(&world, matched, Position)
+    testing.expect(t, found && stored^ == Position{55, 63})
 
-    ecs.destroy_iterator(it)
-    ecs.destroy_world(&world)
+    _, pos, vel, ok = ecs.next_typed(&it)
+    testing.expect(t, !ok && pos == nil && vel == nil)
 }
 
+@(test)
+test_typed_query_with_tag :: proc(t: ^testing.T) {
+    Player :: struct {}
+    world: ecs.World
+    defer ecs.destroy_world(&world)
+    ecs.create_component_pool(&world, Position)
+    ecs.create_component_pool(&world, Player)
+
+    other := ecs.make_entity(&world)
+    ecs.add(&world, other, Position{10, 20})
+    player := ecs.make_entity(&world)
+    ecs.add(&world, player, Position{50, 60})
+    ecs.add(&world, player, Player{})
+
+    it := ecs.query_typed(&world, Position, Player)
+    entity, pos, _, ok := ecs.next_typed(&it)
+    testing.expect(t, ok && entity == player && pos != nil && pos^ == Position{50, 60})
+    _, _, _, ok = ecs.next_typed(&it)
+    testing.expect(t, !ok)
+
+    players := ecs.query_collect_typed(&world, Player)
+    defer delete(players)
+    testing.expect_value(t, len(players), 1)
+    testing.expect(t, len(players) == 1 && players[0] == player)
+}
+
+@(test)
+test_wide_queries :: proc(t: ^testing.T) {
+    Marker :: struct {}
+    Missing :: struct {}
+    world: ecs.World
+    defer ecs.destroy_world(&world)
+    ecs.create_component_pool(&world, Position)
+    ecs.create_component_pool(&world, Velocity)
+    ecs.create_component_pool(&world, Health)
+    ecs.create_component_pool(&world, Mass)
+    ecs.create_component_pool(&world, Marker)
+
+    full := ecs.make_entity(&world)
+    partial := ecs.make_entity(&world)
+    ecs.add(&world, ecs.make_entity(&world), Position{1, 2})
+    ecs.add(&world, ecs.make_entity(&world), Velocity{3, 4})
+    ecs.add(&world, ecs.make_entity(&world), Mass{5})
+    ecs.add(&world, partial, Position{6, 7})
+    ecs.add(&world, partial, Health{8, 9})
+    ecs.add(&world, partial, Velocity{10, 11})
+    ecs.add(&world, full, Position{12, 13})
+    ecs.add(&world, full, Health{14, 15})
+    ecs.add(&world, full, Velocity{16, 17})
+    ecs.add(&world, full, Mass{18})
+    ecs.add(&world, full, Marker{})
+
+    three := ecs.query_typed(&world, Position, Velocity, Health)
+    id, pos, vel, health, ok := ecs.next_typed(&three)
+    testing.expect(t, ok && id == partial && pos^ == Position{6, 7} && vel^ == Velocity{10, 11} && health^ == Health{8, 9})
+    id, pos, vel, health, ok = ecs.next_typed(&three)
+    testing.expect(t, ok && id == full && pos^ == Position{12, 13} && vel^ == Velocity{16, 17} && health^ == Health{14, 15})
+    _, pos, vel, health, ok = ecs.next_typed(&three)
+    testing.expect(t, !ok && pos == nil && vel == nil && health == nil)
+
+    four := ecs.query_typed(&world, Mass, Velocity, Position, Health)
+    mass: ^Mass
+    id, mass, vel, pos, health, ok = ecs.next_typed(&four)
+    testing.expect(t, ok && id == full && mass.value == 18 && vel^ == Velocity{16, 17} && pos^ == Position{12, 13} && health^ == Health{14, 15})
+    _, mass, vel, pos, health, ok = ecs.next_typed(&four)
+    testing.expect(t, !ok && mass == nil && vel == nil && pos == nil && health == nil)
+
+    three_ids := ecs.query_collect_typed(&world, Position, Velocity, Health)
+    defer delete(three_ids)
+    testing.expect(t, slice.equal(three_ids[:], []ecs.EntityID{partial, full}))
+    four_ids := ecs.query_collect_typed(&world, Mass, Velocity, Position, Health)
+    defer delete(four_ids)
+    testing.expect(t, slice.equal(four_ids[:], []ecs.EntityID{full}))
+    missing := ecs.query_collect_typed(&world, Position, Velocity, Health, Missing)
+    defer delete(missing)
+    testing.expect_value(t, len(missing), 0)
+
+    required := []typeid{Position, Velocity, Health, Mass, Marker}
+    legacy := ecs.query(&world, ..required)
+    defer ecs.destroy_iterator(legacy)
+    id, ok = ecs.next(legacy)
+    testing.expect(t, ok && id == full)
+    pos, ok = ecs.get_from_query(legacy, id, Position)
+    testing.expect(t, ok && pos^ == Position{12, 13})
+    _, ok = ecs.next(legacy)
+    testing.expect(t, !ok)
+
+    legacy_ids := ecs.query_collect(&world, ..required)
+    defer delete(legacy_ids)
+    testing.expect(t, slice.equal(legacy_ids[:], four_ids[:]))
+}
 
 @(test)
 test_add_duplicate_overwrites :: proc(t: ^testing.T) {
@@ -276,10 +366,16 @@ test_recycled_component_access :: proc(t: ^testing.T) {
     pos, ok := ecs.get(&world, stale, Position)
     testing.expect(t, !ok && pos == nil)
     testing.expect(t, !ecs.has(&world, stale, Position))
-    it := ecs.query(&world, Position)
-    defer ecs.destroy_iterator(it)
-    pos, ok = ecs.get_from_query(it, stale, Position)
+    legacy := ecs.query(&world, Position)
+    defer ecs.destroy_iterator(legacy)
+    pos, ok = ecs.get_from_query(legacy, stale, Position)
     testing.expect(t, !ok && pos == nil)
+
+    it := ecs.query_typed(&world, Position)
+    match, component, matched := ecs.next_typed(&it)
+    testing.expect(t, matched && match == live && component != nil && component^ == Position{2, 2})
+    _, component, matched = ecs.next_typed(&it)
+    testing.expect(t, !matched && component == nil)
 
     ecs.add(&world, stale, Position{99, 99})
     pos, ok = ecs.get(&world, live, Position)
@@ -298,10 +394,20 @@ test_missing_query_pool :: proc(t: ^testing.T) {
     for i in 0..<2 {
         ecs.add(&world, ecs.make_entity(&world), Position{})
     }
-    orders := [2][2]typeid{{Velocity, Position}, {Position, Velocity}}
-    for types in orders {
-        matches := ecs.query_collect(&world, types[0], types[1])
-        testing.expect_value(t, len(matches), 0)
-        delete(matches)
-    }
+    it := ecs.query_typed(&world, Position, Velocity)
+    _, pos, vel, ok := ecs.next_typed(&it)
+    testing.expect(t, !ok && pos == nil && vel == nil)
+
+    reverse := ecs.query_typed(&world, Velocity, Position)
+    _, vel, pos, ok = ecs.next_typed(&reverse)
+    testing.expect(t, !ok && pos == nil && vel == nil)
+
+    single := ecs.query_typed(&world, Velocity)
+    _, vel, ok = ecs.next_typed(&single)
+    testing.expect(t, !ok && vel == nil)
+
+    ecs.create_component_pool(&world, Velocity)
+    matches := ecs.query_collect_typed(&world, Position, Velocity)
+    defer delete(matches)
+    testing.expect_value(t, len(matches), 0)
 }

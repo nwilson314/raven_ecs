@@ -28,7 +28,7 @@ main :: proc() {
 
     world := ecs.World{}
     ecs.create_component_pool(&world, Transform)
-    color_pool := ecs.create_component_pool(&world, Color)
+    ecs.create_component_pool(&world, Color)
 
     spawn_dots(&world, BENCH_N)
 
@@ -37,10 +37,11 @@ main :: proc() {
             rl.TakeScreenshot("sprint1_bench.png")
         }
         if rl.IsMouseButtonPressed(.LEFT) {
-            for i in 0 ..< len(color_pool.dense) {
-                color, ok := ecs.get(&world, ecs.EntityID(i), Color)
+            colors := ecs.query_typed(&world, Color)
+            for {
+                _, color, ok := ecs.next_typed(&colors)
                 if !ok {
-                    continue
+                    break
                 }
                 color.r = u8(rl.GetRandomValue(0, 255))
                 color.g = u8(rl.GetRandomValue(0, 255))
@@ -48,24 +49,17 @@ main :: proc() {
             }
             fmt.println("Colors changed")
         }
-        it := ecs.query(&world, Transform, Color)
+        it := ecs.query_typed(&world, Transform, Color)
         rl.BeginDrawing()
         rl.ClearBackground(rl.RAYWHITE)
         
         for {
-            entity, ok := ecs.next(it)
+            _, transform, color, ok := ecs.next_typed(&it)
             if !ok {
-                ecs.destroy_iterator(it)
                 break
             }
 
-            transform, ok_transform := ecs.get_from_query(it, entity, Transform)
-            color, ok_color := ecs.get_from_query(it, entity, Color)
-            // transform, ok_transform := ecs.get(&world, entity, Transform)
-            // color, ok_color := ecs.get(&world, entity, Color)
-            if ok_transform && ok_color {
-                rl.DrawCircle(i32(transform.x), i32(transform.y), 10, rl.Color{color.r, color.g, color.b, color.a})
-            }
+            rl.DrawCircle(i32(transform.x), i32(transform.y), 10, rl.Color{color.r, color.g, color.b, color.a})
         }
         fps := rl.GetFPS()
         fps_text := strings.clone_to_cstring(fmt.tprintf("FPS: %d", fps))

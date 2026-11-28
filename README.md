@@ -7,7 +7,7 @@ A high-performance Entity Component System (ECS) written in Odin, designed for g
 - **Fast Entity Management**: Efficient entity creation/destruction with ID recycling
 - **Generational IDs**: Component lookups check the full entity ID, including its generation
 - **Component Pools**: Sparse set data structure for optimal memory layout and cache performance
-- **Query System**: Fast iteration over entities with specific component combinations
+- **Queries**: Variadic filters and allocation-free typed iterators for one to four components
 - **Type Safe**: Leverages Odin's type system for compile-time safety
 - **Safe by Default**: Bounds checks on unregistered components, duplicate add protection, MAX_ENTITIES enforcement
 
@@ -141,36 +141,40 @@ ecs.get(&world, target, Transform)   // returns nil, false
 ecs.is_alive(&world, target)         // returns false
 ```
 
-Both `get` and `get_from_query` return `nil, false` for a stale ID. Calling `add`, `remove`, or `destroy_entity` with that ID leaves the replacement entity untouched. These checks apply when resolving an ID. A previously returned component pointer can become invalid when its pool grows or entries move.
+`get` and `get_from_query` return `nil, false` for a stale ID. Calling `add`, `remove`, or `destroy_entity` with that ID leaves the replacement entity untouched. These checks apply when resolving an ID. A previously returned component pointer can become invalid when its pool grows or entries move.
 
 ### 5. Querying Entities
 
+Use `query_typed` for one to four required component types known at compile time. Use `query` with `get` for larger queries or component lists assembled at runtime. In either query loop, use `get` for optional components so they have no effect on matching.
+
 ```odin
-it := ecs.query(&world, Transform, Velocity)
-defer ecs.destroy_iterator(it)
+it := ecs.query_typed(&world, Transform, Velocity)
 
 for {
-    entity, ok := ecs.next(it)
+    entity, transform, velocity, ok := ecs.next_typed(&it)
     if !ok { break }
-
-    transform, _ := ecs.get(&world, entity, Transform)
-    velocity, _ := ecs.get(&world, entity, Velocity)
 
     transform.x += velocity.dx
     transform.y += velocity.dy
+
+    if color, found := ecs.get(&world, entity, Color); found {
+        color.a = 255
+    }
 }
 ```
 
-Use `get(&world, entity, T)` by default. It looks up the pool by type in the world, so you can use it with a stored entity ID or read another component outside the query’s filter.
+Each successful call to `next_typed(&it)` returns the entity ID, a mutable pointer for each requested component in the same order, and `true`. Use `_` to discard a result for a tag component.
 
-In a frequently executed loop, you can also use `get_from_query(it, entity, T)`, for example `ecs.get_from_query(it, entity, Velocity)` in the loop above. It scans the iterator’s pools in query order, then performs the same owner check as `get`. A type omitted from the query returns `nil, false` even if the entity has that component. Measure the full loop on your target platform when choosing an accessor for performance.
+The typed iterator is a value and needs no cleanup. Either query API returns zero matches if any requested pool is missing. Update component values in the loop and defer adding or removing components, destroying entities, or changing pools until after iteration. Structural changes can invalidate component pointers and move entries past the iterator.
 
-A query returns zero matches if any requested component type has no registered pool. You can update component values during iteration. To remove components or destroy entities, collect the matches first. Removal moves the last entry into the vacated slot, so an active iterator can skip that entity.
+#### Variadic Queries
+
+Pass the required types to `query(&world, ..types)`. Advance it with `next(it)` to get an entity ID and a success flag, fetch the components you need with `get`, and release the iterator with `destroy_iterator(it)`.
 
 #### Collect All Matching Entities
 
 ```odin
-entities := ecs.query_collect(&world, Transform, Color)
+entities := ecs.query_collect_typed(&world, Transform, Color)
 defer delete(entities)
 
 for entity in entities {
@@ -178,28 +182,18 @@ for entity in entities {
 }
 ```
 
+Use `query_collect` with a larger or runtime-selected list. Both collectors return entity IDs in a dynamic array owned by the caller.
+
 ## Performance
 
-The repository benchmarks use 100,000 entities for the accessor comparison. Each frame visits every match, reads Position and Velocity, and updates Position. The timings below are for the whole loop, in native macOS arm64 builds with `-o:speed`. Each cell is the median of eight runs. Frame timings average 60 frames per run.
+These update loops read every requested component and update `Position` for 100,000 matching entities. Timings are from macOS arm64 with `-o:speed`, in milliseconds per frame. Each result is the median of seven 60-frame samples after warmup.
 
-| Repository benchmark | Before stale-ID fix (d8381ac) | With stale-ID fix |
+| Required components | Variadic + `get` | Typed |
 |---|---:|---:|
-| Pure iteration | 0.323 ms/frame | 0.319 ms/frame |
-| Update using `get` | 0.613 ms/frame | 0.712 ms/frame |
-| Update using `get_from_query` | 0.517 ms/frame | 0.711 ms/frame |
-| Add and remove both components on every entity | 4.58 ms total | 4.77 ms total |
+| 3 | 0.853 | 0.252 |
+| 4 | 1.133 | 0.340 |
 
-The two accessors took nearly identical time in the repository’s two-type benchmark after the fix. A separate local experiment used six registered types on every entity, updated the same two components in the same world, and alternated which accessor ran first.
-
-| Query in the six-type world | `get` (ms/frame) | `get_from_query` (ms/frame) |
-|---|---:|---:|
-| Query only Position and Velocity | 1.32 | 0.70 |
-| Query all six, Position and Velocity first | 1.61 | 1.07 |
-| Query all six, Position and Velocity last | 1.59 | 1.31 |
-
-Moving the two accessed types to the end of the query increased the full-loop time for `get_from_query`. Its advantage varied with the workload. Browser and WebAssembly timings were outside the scope of these measurements.
-
-Run the repository benchmarks and tests locally with `odin test tests/ -o:speed -define:ODIN_TEST_THREADS=1`.
+Run the benchmarks and tests with `odin test tests/ -o:speed -define:ODIN_TEST_THREADS=1`. The benchmark suite also reports the `get_from_query` comparison. [Benchmark source](tests/benchmark.odin)
 
 ### Complexity
 
@@ -208,9 +202,9 @@ Run the repository benchmarks and tests locally with `odin test tests/ -o:speed 
 | Entity creation | O(1) amortized |
 | Component add | O(1) amortized |
 | World component get/has | O(1) average |
-| Get component from query | O(k) worst case for k queried types |
 | Component remove | O(1) swap-and-pop |
-| Query iteration | O(n × k) worst case for n entities in the smallest pool and k queried types |
+| Typed query iteration | O(n) for n entities in the smallest queried pool, with up to four types |
+| Variadic query iteration | O(n × k) for n entities in the smallest queried pool and k required types |
 | Entity destruction | O(p) where p = number of registered component types |
 
 ## API Reference
@@ -224,11 +218,14 @@ Run the repository benchmarks and tests locally with `odin test tests/ -o:speed 
 | `get(&world, entity, T)` | Get pointer to component, returns `(^T, bool)` |
 | `has(&world, entity, T)` | Check if entity has component |
 | `remove(&world, entity, T)` | Remove a component |
-| `query(&world, ..types)` | Create iterator for entities matching all types |
-| `next(it)` | Advance iterator, returns `(EntityID, bool)` |
-| `get_from_query(it, entity, T)` | Get a component of a type requested by this iterator, returning `(^T, bool)` |
-| `destroy_iterator(it)` | Free iterator memory |
-| `query_collect(&world, ..types)` | Collect all matching entities into a dynamic array |
+| `query(&world, ..types)` | Create a variadic iterator for entities matching every requested type |
+| `next(it)` | Advance a variadic iterator and return the entity ID and a success flag |
+| `get_from_query(it, entity, T)` | Compatibility helper that looks up a component of a type requested by a variadic query |
+| `destroy_iterator(it)` | Free a variadic iterator |
+| `query_typed(&world, T, ...)` | Create a typed iterator for one to four required types |
+| `next_typed(&it)` | Return the entity ID, a pointer per requested type, and a success flag |
+| `query_collect(&world, ..types)` | Collect matching entity IDs for any number of required types |
+| `query_collect_typed(&world, T, ...)` | Collect matching entity IDs for one to four required types |
 | `create_component_pool(&world, T)` | Register a component type (once per type) |
 | `destroy_world(&world)` | Free all pools and world resources |
 | `entity_index(id)` | Extract the index portion of an EntityID |
@@ -251,5 +248,5 @@ odin test tests/
 odin test tests/ -o:speed -define:ODIN_TEST_ALWAYS_REPORT_MEMORY=true
 
 # Build the Raylib demo
-odin build tests/main.odin
+odin build tests/main.odin -file
 ```
